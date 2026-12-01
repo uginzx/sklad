@@ -1,0 +1,43 @@
+// Данные, на которые опирается обмен со складом, поверх MyCompany: внешние ключи объектов (если учёт заполняется
+// из другой системы), ячейки склада и несколько фото на товар.
+MODULE SkladModel;
+
+REQUIRE System, Item, ItemImage, Location, Partner, SalesOrder;
+
+NAMESPACE Sklad;
+
+// ---- Внешние ключи: GUID объекта в другой учётной системе (например, при переносе из 1С). Пусто — свой ключ
+
+externalId 'Внешний ключ' = DATA STRING[36] (Item) CHARWIDTH 36;
+externalId 'Внешний ключ' = DATA STRING[36] (Partner) CHARWIDTH 36;
+externalId 'Внешний ключ' = DATA STRING[36] (Sales.Order) CHARWIDTH 36;
+
+// ---- Ячейки: дочерние места склада
+
+barcode 'Штрихкод ячейки' = DATA STRING[50] (Location) CHARWIDTH 8;
+walkOrder 'Порядок обхода' = DATA INTEGER (Location);
+binNote 'Примечание' = DATA ISTRING[200] (Location) CHARWIDTH 30;
+in 'Лежит в ячейке' = DATA BOOLEAN (Location, Item);
+mainBin 'Основная ячейка' = DATA Location (Item);
+nameMainBin 'Основная ячейка' (Item i) = name(mainBin(i));
+
+// ---- Фото товара: несколько на товар, одно главное (его превью — картинка товара MyCompany)
+
+CLASS ItemImage 'Фото товара';
+TABLE skladItemImage (ItemImage);
+
+item 'Товар' = DATA Item (ItemImage) NONULL DELETE INDEXED;
+order 'Порядок' = DATA INTEGER (ItemImage);
+original 'Фото' = DATA IMAGEFILE (ItemImage);
+preview 'Превью' = DATA IMAGEFILE (ItemImage);
+source 'Источник' = DATA STRING[10] (ItemImage) CHARWIDTH 6;
+id 'Ключ' = DATA STRING[60] (ItemImage) CHARWIDTH 20; // «sklad:<GUID товара>:<номер снимка>»
+itemImage (STRING[60] id) = GROUP AGGR ItemImage m BY id(m);
+mainImage 'Главное фото' = DATA ItemImage (Item);
+
+EXTEND FORM item
+    PROPERTIES(i) externalId, nameMainBin
+    OBJECTS im = ItemImage
+    PROPERTIES(im) READONLY order, preview, source
+    FILTERS item(im) = i
+;

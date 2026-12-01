@@ -1,0 +1,6 @@
+*.apk
+server/config.php
+server/tests/config.php
+1c/tools/__pycache__/
+android/.kotlin/
+1c/build/

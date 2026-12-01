@@ -1,0 +1,574 @@
+// Обмен со складом по заказам покупателей: заказы к сборке → сервер; итоги сборки и фото коробок ← сервер;
+// новые заказы из приложения (черновики) и дозаказы в собираемый заказ ← сервер.
+MODULE SkladOrders;
+
+REQUIRE SkladItems, SalesOrderConfirmed, SalesOrderPricelist, SalesOrderShipment, SalesOrderType,
+        Individual, PartnerSales, Company, ServiceP;
+
+NAMESPACE Sklad;
+
+// ---- Заказы к сборке → push.orders: изменившиеся (по отпечатку), push.orders_remove — те, что больше не собирать;
+// раз в сутки — полный список (full: чего нет в списке, сервер снимает с телефонов)
+
+// собрать нужно то, что ещё не отгружено, по товарам (строки одного товара складываются, как в 1С)
+skladToShip (Sales.Order o, Product p) = GROUP SUM toShip(Sales.OrderLine l) IF order(l) = o AND shippedProduct(l) = p;
+skladPick (Sales.Order o) = skladActive(o) AND location(o) = skladStock() AND toShip(o) > 0;
+skladLine (Sales.Order o, Product p) = PARTITION SUM 1 IF skladToShip(o, p) > 0 ORDER name(p), p BY o;
+
+// доставка и другие услуги заказа: телефон показывает их суммы (строка «Доплата» — с тем, за что она)
+skladServiceName (Sales.OrderLine l) = CONCAT ': ', nameItem(l), description(l);
+skladServiceSum (Sales.OrderLine l) = OVERRIDE amount(l), 0.0;
+skladServices (Sales.Order o) = GROUP CONCAT skladServiceName(Sales.OrderLine l) + r'=' + STRING(skladServiceSum(l))
+    IF order(l) = o AND isService(l), r',' ORDER l;
+
+skladHash (Sales.Order o) = skladMd5(CONCAT r'|', number(o), STRING(dateTime(o)), nameCustomer(o), note(o), nameStatus(o),
+    (GROUP CONCAT guid(Product p) + r':' + STRING(skladToShip(o, p)) IF skladToShip(o, p) > 0, r',' ORDER guid(p), p),
+    skladServices(o));
+skladSentOrder 'Отпечаток заказа на складе' = DATA STRING[32] (STRING[36]);
+skladPushHash = DATA LOCAL NESTED STRING[32] (Sales.Order);
+// GUID заказов, которые больше не собирать (сменили статус, отгрузили, удалили)
+skladGoneOrder = DATA LOCAL NESTED BOOLEAN (STRING[36]);
+
+skladMarkOrders () {
+    skladPushHash(Sales.Order o) <- skladHash(o) WHERE skladPick(o) AND (skladFull() OR NOT skladHash(o) = skladSentOrder(guid(o)));
+    skladGoneOrder(STRING[36] g) <- TRUE WHERE skladSentOrder(g) AND NOT skladPick(skladOrder(g));
+}
+
+FORM skladOrdersOut
+    PROPERTIES() full = skladFull
+
+    OBJECTS items = Sales.Order
+    PROPERTIES(items) guid, number, date = dateTime, customer = nameCustomer, comment = note, state = nameStatus
+    FILTERS skladPushHash(items)
+
+    OBJECTS lines = Product
+    PROPERTIES n = skladLine(items, lines), guid2 = guid(lines) EXTID 'guid', unit = skladUnit(lines), qty = skladToShip(items, lines)
+    FILTERS skladToShip(items, lines) > 0
+
+    OBJECTS services = Sales.OrderLine
+    PROPERTIES serviceName = skladServiceName(services) EXTID 'name', serviceSum = skladServiceSum(services) EXTID 'sum'
+    FILTERS order(services) = items, isService(services)
+;
+
+// ---- Итоги сборки ← inbox.results: кто и когда собрал, сколько по каждому товару, фото коробки — к заказу.
+// Сам заказ не меняется (как в 1С): итог лежит рядом, отгрузку оформляет человек.
+
+skladPicker 'Собрал' = DATA ISTRING[100] (Sales.Order) CHARWIDTH 15;
+skladPickedAt 'Собран' = DATA DATETIME (Sales.Order);
+skladComplete 'Собран полностью' = DATA BOOLEAN (Sales.Order);
+skladPicked 'Собрано' = DATA NUMERIC[16,3] (Sales.Order, Product);
+skladPickNote 'Примечание сборщика' = DATA ISTRING[200] (Sales.Order, Product) CHARWIDTH 20;
+
+CLASS SkladOrderPhoto 'Фото сборки';
+TABLE skladOrderPhoto (SkladOrderPhoto);
+order 'Заказ' = DATA Sales.Order (SkladOrderPhoto) NONULL DELETE INDEXED;
+id 'Номер снимка на сервере' = DATA INTEGER (SkladOrderPhoto);
+photo 'Фото' = DATA IMAGEFILE (SkladOrderPhoto);
+// номер снимка — на сервере склада; ключ — вместе с заказом: если базу сервера поднимут заново, номера начнутся снова
+skladOrderPhoto (Sales.Order o, INTEGER id) = GROUP AGGR SkladOrderPhoto f BY order(f), id(f);
+
+rGuid = DATA LOCAL NESTED STRING[36] (INTEGER);
+rPicker = DATA LOCAL NESTED ISTRING[100] (INTEGER);
+rFinished = DATA LOCAL NESTED DATETIME (INTEGER);
+rComplete = DATA LOCAL NESTED BOOLEAN (INTEGER);
+rlOrder = DATA LOCAL NESTED INTEGER (INTEGER);
+rlGuid = DATA LOCAL NESTED STRING[36] (INTEGER);
+rlQty = DATA LOCAL NESTED NUMERIC[16,3] (INTEGER);
+rlPicked = DATA LOCAL NESTED NUMERIC[16,3] (INTEGER);
+rlNote = DATA LOCAL NESTED ISTRING[200] (INTEGER);
+rpOrder = DATA LOCAL NESTED INTEGER (INTEGER);
+rpId = DATA LOCAL NESTED INTEGER (INTEGER);
+
+FORM skladResultsIn
+    OBJECTS items = INTEGER EXTID 'results'
+    PROPERTIES(items) guid = rGuid, picker = rPicker, finished = rFinished EXTID 'finished_at', complete = rComplete
+
+    OBJECTS lines = INTEGER
+    PROPERTIES(lines) lineGuid = rlGuid EXTID 'guid', qty = rlQty, picked = rlPicked, note = rlNote
+    FILTERS rlOrder(lines) = items
+
+    OBJECTS photos = INTEGER
+    PROPERTIES(photos) photoId = rpId EXTID 'value'
+    FILTERS rpOrder(photos) = items
+;
+
+// Недостача: собрано меньше, чем просили (по товару, в единицах заказа) — как «УменьшитьДоСобранного» в 1С 1.10.0
+skladMiss (INTEGER i, Product p) = GROUP SUM rlQty(INTEGER j) (-) rlPicked(j) IF rlOrder(j) = i AND skladProductGuid(rlGuid(j)) = p;
+
+// Уменьшить заказ до собранного: строки товара — на несобранное, начиная с последней; ставшие пустыми — удалить.
+// Не собрано ничего — заказ не трогаем, только отметка. Вызывается один раз на итог (по времени сборки).
+skladReduceToPicked (Sales.Order o, INTEGER i) {
+    LOCAL left = NUMERIC[16,3] ();
+    IF NOT (GROUP SUM rlPicked(INTEGER j) IF rlOrder(j) = i) THEN {
+        note(o) <- ISTRING(CONCAT '\n', note(o), 'Сборка: ничего не собрано, заказ не изменён [сборка ' + rFinished(i) + ']');
+        RETURN;
+    }
+    note(o) <- ISTRING(CONCAT '\n', note(o), 'Сборка: не хватило на складе, заказ уменьшен до собранного: ' +
+        (GROUP CONCAT (name(Product p) + ' − ' + skladMiss(i, p)) IF skladMiss(i, p) > 0, '; ' ORDER name(p), p) +
+        ' [сборка ' + rFinished(i) + ']');
+    FOR skladMiss(i, Product p) > 0 DO {
+        left() <- skladMiss(i, p);
+        FOR order(Sales.OrderLine l) = o AND shippedProduct(l) = p AND toShip(l) > 0 ORDER DESC l DO
+            IF left() > 0 THEN {
+                quantity(l) <- quantity(l) - (MIN toShip(l), left());
+                left() <- left() - (MIN toShip(l), left());
+            }
+    }
+    DELETE Sales.OrderLine l WHERE order(l) = o AND NOT quantity(l) > 0;
+}
+
+skladReceiveResults () {
+    IMPORT skladResultsIn JSON FROM skladInbox();
+    IF NOT (GROUP SUM 1 IF rGuid(INTEGER i)) THEN RETURN;
+
+    LOCAL NESTED accepted = BOOLEAN (INTEGER);
+    FOR rGuid(INTEGER i) ORDER i DO {
+        IF NOT skladOrder(rGuid(i)) THEN
+            accepted(i) <- TRUE; // заказа нет — подтверждаем, иначе сервер отдавал бы его вечно
+        ELSE NEWSESSION {
+            FOR Sales.Order o = skladOrder(rGuid(i)) DO {
+                // новый итог (не повтор после потерянного подтверждения) с недостачей — уменьшить заказ
+                IF NOT rComplete(i) AND NOT skladPickedAt(o) = rFinished(i) THEN skladReduceToPicked(o, i);
+                skladPicker(o) <- rPicker(i);
+                skladPickedAt(o) <- rFinished(i);
+                skladComplete(o) <- rComplete(i);
+                skladPicked(o, Product p) <- (GROUP SUM rlPicked(INTEGER j) IF rlOrder(j) = i AND skladProductGuid(rlGuid(j)) = p)
+                    WHERE (GROUP SUM 1 IF rlOrder(INTEGER j) = i AND skladProductGuid(rlGuid(j)) = p);
+                skladPickNote(o, Product p) <- (GROUP MAX rlNote(INTEGER j) IF rlOrder(j) = i AND skladProductGuid(rlGuid(j)) = p)
+                    WHERE (GROUP SUM 1 IF rlOrder(INTEGER j) = i AND skladProductGuid(rlGuid(j)) = p);
+                FOR rpOrder(INTEGER k) = i AND NOT skladOrderPhoto(o, rpId(k)) DO {
+                    skladGet(r'/api/erp/photo/' + rpId(k));
+                    NEW f = SkladOrderPhoto {
+                        order(f) <- o;
+                        id(f) <- rpId(k);
+                        photo(f) <- IMAGEFILE(skladResponse());
+                    }
+                }
+            }
+            APPLY;
+            IF canceled() THEN
+                skladFail(r'results', applyMessage());
+            ELSE
+                accepted(i) <- TRUE;
+        }
+    }
+    skladAckResults() <- JSON FROM guids = (JSON FROM value = rGuid(INTEGER i) WHERE accepted(i) ORDER i);
+}
+
+// ---- Удалённые на телефоне фото товаров и коробок ← inbox.photo_dels (форма — SkladItems)
+
+skladReceivePhotoDels () {
+    IMPORT skladPhotoDelsIn JSON FROM skladInbox();
+    IF NOT (GROUP SUM 1 IF xId(INTEGER i)) THEN RETURN;
+    FOR xKind(INTEGER i) = 'product' AND ItemImage m = itemImage(STRING[60](r'sklad:' + xOwner(i) + r':' + xPhoto(i))) DO {
+        IF mainImage(item(m)) = m THEN {
+            mainImage(Item it) <- (GROUP LAST ItemImage o IF item(o) = it AND o != m ORDER order(o), o) WHERE it = item(m);
+            image(Item it) <- preview(mainImage(it)) WHERE it = item(m);
+        }
+        DELETE m;
+    }
+    DELETE SkladOrderPhoto f WHERE (GROUP SUM 1 IF xKind(INTEGER i) = 'order' AND xPhoto(i) = id(f) AND xOwner(i) = guid(order(f)));
+    APPLY;
+    IF canceled() THEN {
+        skladFail(r'photo_dels', applyMessage());
+        RETURN;
+    }
+    skladAckPhotoDels() <- JSON FROM items = (JSON FROM id = xId(INTEGER i), ok = TRUE WHERE xId(i) ORDER i);
+}
+
+// ---- Новые заказы из приложения ← inbox.drafts → заказ покупателя с GUID черновика, подтверждённый
+// (резерв), → push.ack.drafts {uuid, number} или {uuid, error}. Повтор безопасен: заказ ищется по GUID.
+
+skladOrderType = DATA Sales.OrderType ();
+nameSkladOrderType 'Тип заказа из приложения' () = name(skladOrderType());
+skladConfirmNew 'Подтверждать заказы из приложения (резерв)' = DATA BOOLEAN ();
+
+skladAuthor 'Создан в приложении склада' = DATA ISTRING[100] (Sales.Order) CHARWIDTH 15;
+
+// один заказ и один покупатель на GUID из приложения: защита от двойного создания при одновременных проходах
+skladOrderCount (STRING[36] s) = GROUP SUM 1 IF skladId(Sales.Order o) = s;
+CONSTRAINT SETCHANGED(skladId(Sales.Order o)) AND skladOrderCount(skladId(o)) > 1
+    MESSAGE 'Заказ из приложения склада с этим GUID уже есть';
+skladPartnerCount (STRING[36] s) = GROUP SUM 1 IF skladId(Partner p) = s;
+CONSTRAINT SETCHANGED(skladId(Partner p)) AND skladPartnerCount(skladId(p)) > 1
+    MESSAGE 'Покупатель из приложения склада с этим GUID уже есть';
+
+dfUuid = DATA LOCAL NESTED STRING[36] (INTEGER);
+dfAuthor = DATA LOCAL NESTED ISTRING[100] (INTEGER);
+dfCustomer = DATA LOCAL NESTED STRING[36] (INTEGER);
+dfNewName = DATA LOCAL NESTED ISTRING[200] (INTEGER);
+dfNewPhone = DATA LOCAL NESTED ISTRING[50] (INTEGER);
+dfPriceType = DATA LOCAL NESTED STRING[36] (INTEGER);
+dfComment = DATA LOCAL NESTED TEXT (INTEGER);
+dlDraft = DATA LOCAL NESTED INTEGER (INTEGER);
+dlGuid = DATA LOCAL NESTED STRING[36] (INTEGER);
+dlQty = DATA LOCAL NESTED NUMERIC[16,3] (INTEGER);
+dlPrice = DATA LOCAL NESTED NUMERIC[10,2] (INTEGER);
+
+GROUP customer_new;
+
+FORM skladDraftsIn
+    OBJECTS items = INTEGER EXTID 'drafts'
+    PROPERTIES(items) uuid = dfUuid, author = dfAuthor, customer = dfCustomer, price_type = dfPriceType, comment = dfComment
+    PROPERTIES(items) IN customer_new newName = dfNewName EXTID 'name', newPhone = dfNewPhone EXTID 'phone'
+
+    OBJECTS lines = INTEGER
+    PROPERTIES(lines) lineGuid = dlGuid EXTID 'guid', qty = dlQty, price = dlPrice
+    FILTERS dlDraft(lines) = items
+;
+
+dfNumber = DATA LOCAL NESTED STRING[50] (INTEGER);
+dfError = DATA LOCAL NESTED STRING[250] (INTEGER);
+
+// почему черновик нельзя провести; NULL — можно
+skladDraftProblem (INTEGER i) = CASE
+    WHEN NOT skladStock() THEN 'Не задан склад обмена'
+    WHEN NOT skladPriceTypeGuid(dfPriceType(i)) THEN 'Нет такого вида цен'
+    WHEN NOT skladPartner(dfCustomer(i)) AND NOT dfNewName(i) THEN 'Покупателя нет в учёте'
+    WHEN NOT (GROUP SUM 1 IF dlDraft(INTEGER j) = i) THEN 'В заказе нет строк'
+    WHEN (GROUP SUM 1 IF dlDraft(INTEGER j) = i AND NOT skladItem(dlGuid(j))) THEN 'Товара из заказа нет в учёте';
+
+skladNewCustomer (INTEGER i) {
+    NEW p = Individual {
+        skladId(p) <- dfCustomer(i);
+        lastName(p) <- ISTRING[30](dfNewName(i));
+        firstName(p) <- ISTRING[30](substrFrom(dfNewName(i), 31)) IF length(dfNewName(i)) > 30;
+        phone(p) <- ISTRING[100](dfNewPhone(i));
+        isCustomer(p) <- TRUE;
+    }
+}
+
+skladCreateOrder (INTEGER i) {
+    IF NOT skladPartner(dfCustomer(i)) THEN skladNewCustomer(i);
+    NEW o = Sales.Order {
+        skladId(o) <- dfUuid(i);
+        skladAuthor(o) <- dfAuthor(i);
+        type(o) <- OVERRIDE skladOrderType(), Sales.orderType(r'order');
+        company(o) <- OVERRIDE company(skladStock()), defaultCompany();
+        customer(o) <- skladPartner(dfCustomer(i));
+        location(o) <- skladStock();
+        // MyCompany при смене покупателя или типа ставит вид цен покупателя: сначала даём ему отработать
+        executeLocalEvents();
+        priceType(o) <- skladPriceTypeGuid(dfPriceType(i));
+        dateTime(o) <- currentDateTime();
+        scheduledDateTime(o) <- currentDateTime();
+        note(o) <- ISTRING(CONCAT '\n', (dfComment(i) IF dfComment(i) != ''), 'Создан в приложении «Склад»: ' + dfAuthor(i),
+                           'Телефон: ' + (dfNewPhone(i) IF dfNewPhone(i) != ''));
+        FOR dlDraft(INTEGER j) = i NEW l = Sales.OrderLine DO {
+            order(l) <- o;
+            item(l) <- skladItem(dlGuid(j));
+            quantity(l) <- dlQty(j);
+            price(l) <- dlPrice(j);
+        }
+        IF NOT number(o) AND NOT numerator(type(o)) THEN number(o) <- STRING[50](r'СКЛ-' + left(dfUuid(i), 8));
+        IF skladConfirmNew() THEN confirmed(o) <- TRUE;
+    }
+}
+
+skladReceiveDrafts () {
+    IMPORT skladDraftsIn JSON FROM skladInbox();
+    IF NOT (GROUP SUM 1 IF dfUuid(INTEGER i)) THEN RETURN;
+
+    FOR dfUuid(INTEGER i) ORDER i DO {
+        IF skladOrder(dfUuid(i)) THEN
+            dfNumber(i) <- number(skladOrder(dfUuid(i)));
+        ELSE IF skladDraftProblem(i) THEN
+            dfError(i) <- STRING[250](skladDraftProblem(i));
+        ELSE NEWSESSION {
+            skladCreateOrder(i);
+            APPLY;
+            IF canceled() THEN NEWSESSION {
+                // его мог только что создать другой проход — тогда это не ошибка
+                IF skladOrder(dfUuid(i)) THEN dfNumber(i) <- number(skladOrder(dfUuid(i)));
+                ELSE dfError(i) <- STRING[250](OVERRIDE applyMessage(), 'Заказ не записан');
+            } ELSE
+                dfNumber(i) <- number(skladOrder(dfUuid(i)));
+        }
+    }
+    skladAckDrafts() <- JSON FROM items = (JSON FROM uuid = dfUuid(INTEGER i), number = dfNumber(i), error = dfError(i)
+                              WHERE dfNumber(i) OR dfError(i) ORDER i);
+}
+
+// ---- Дозаказ с телефона ← inbox.order_adds (сервер с дозаказами; без них ключа нет): товар в собираемый
+// заказ. Товар уже есть — растёт его строка, нет — новая строка по цене вида цен заказа. Отметка дозаказа хранится:
+// повтор после потерянного ответа строку не удваивает. → push.ack.order_adds {uuid, ok, error}.
+
+CLASS SkladOrderAdd 'Дозаказ со склада';
+TABLE skladOrderAdd (SkladOrderAdd);
+uuid 'Ключ' = DATA STRING[36] (SkladOrderAdd);
+skladOrderAdd (STRING[36] uuid) = GROUP AGGR SkladOrderAdd a BY uuid(a);
+order 'Заказ' = DATA Sales.Order (SkladOrderAdd) INDEXED;
+item 'Товар' = DATA Item (SkladOrderAdd);
+quantity 'Количество' = DATA NUMERIC[16,3] (SkladOrderAdd);
+author 'Кто' = DATA ISTRING[100] (SkladOrderAdd);
+dateTime 'Когда' = DATA DATETIME (SkladOrderAdd);
+
+aUuid = DATA LOCAL NESTED STRING[36] (INTEGER);
+aOrder = DATA LOCAL NESTED STRING[36] (INTEGER);
+aGuid = DATA LOCAL NESTED STRING[36] (INTEGER);
+aQty = DATA LOCAL NESTED NUMERIC[16,3] (INTEGER);
+aAuthor = DATA LOCAL NESTED ISTRING[100] (INTEGER);
+aOk = DATA LOCAL NESTED BOOLEAN (INTEGER);
+aError = DATA LOCAL NESTED STRING[240] (INTEGER);
+
+FORM skladAddsIn
+    OBJECTS items = INTEGER EXTID 'order_adds'
+    PROPERTIES(items) uuid = aUuid, order = aOrder, guid = aGuid, qty = aQty, author = aAuthor
+;
+
+skladAddLine (Sales.Order o, Item it) = GROUP MIN Sales.OrderLine l IF order(l) = o AND item(l) = it AND quantity(l) > 0;
+
+skladApplyAdd (INTEGER i, Sales.Order o, Item it) {
+    IF skladAddLine(o, it) THEN
+        quantity(Sales.OrderLine l) <- quantity(l) + aQty(i) WHERE l = skladAddLine(o, it);
+    ELSE NEW l = Sales.OrderLine {
+        order(l) <- o;
+        item(l) <- it;
+        quantity(l) <- aQty(i);
+        price(l) <- OVERRIDE priceA(priceType(o), it, currentDateTime()), priceA(skladPriceType(), it, currentDateTime());
+    }
+    note(o) <- ISTRING(CONCAT '\n', note(o), 'Дозаказ в приложении «Склад» (' + aAuthor(i) + '): ' + name(it) + ' × ' + aQty(i));
+    NEW a = SkladOrderAdd {
+        uuid(a) <- aUuid(i);
+        order(a) <- o;
+        item(a) <- it;
+        quantity(a) <- aQty(i);
+        author(a) <- aAuthor(i);
+        dateTime(a) <- currentDateTime();
+    }
+}
+
+skladReceiveAdds () {
+    IMPORT skladAddsIn JSON FROM skladInbox();
+    IF NOT (GROUP SUM 1 IF aUuid(INTEGER i)) THEN RETURN;
+
+    FOR aUuid(INTEGER i) ORDER i DO {
+        IF skladOrderAdd(aUuid(i)) THEN
+            aOk(i) <- TRUE;
+        ELSE IF NOT skladOrder(aOrder(i)) THEN
+            aError(i) <- 'Заказа нет в учёте';
+        ELSE IF NOT skladItem(aGuid(i)) THEN
+            aError(i) <- 'Товара нет в учёте';
+        ELSE IF NOT (aQty(i) > 0) THEN
+            aError(i) <- 'Неверное количество';
+        ELSE NEWSESSION {
+            skladApplyAdd(i, skladOrder(aOrder(i)), skladItem(aGuid(i)));
+            APPLY;
+            IF canceled() THEN
+                aError(i) <- STRING[240](OVERRIDE applyMessage(), 'Дозаказ не записан');
+            ELSE
+                aOk(i) <- TRUE;
+        }
+    }
+    skladAckAdds() <- JSON FROM items = (JSON FROM uuid = aUuid(INTEGER i), ok = aOk(i), error = aError(i) WHERE aOk(i) OR aError(i) ORDER i);
+}
+
+// ---- В карточке заказа: итог сборки, фото, дозаказы
+
+EXTEND FORM Sales.order
+    PROPERTIES(o) READONLY skladPicker, skladPickedAt, skladComplete, skladAuthor
+
+    OBJECTS sp = SkladOrderPhoto
+    PROPERTIES(sp) READONLY id, photo
+    FILTERS order(sp) = o
+
+    OBJECTS sa = SkladOrderAdd
+    PROPERTIES(sa) READONLY dateTime, author, quantity
+    PROPERTIES READONLY nameItemAdd = name(item(sa))
+    FILTERS order(sa) = o
+;
+
+DESIGN Sales.order {
+    details {
+        NEW sklad {
+            caption = 'Склад';
+            MOVE PROPERTY(skladPicker(o));
+            MOVE PROPERTY(skladPickedAt(o));
+            MOVE PROPERTY(skladComplete(o));
+            MOVE PROPERTY(skladAuthor(o));
+            MOVE BOX(sp);
+            MOVE BOX(sa);
+        }
+    }
+}
+
+// ---- Услуги «Доставка заказа» и «Доплата»: нет — заводятся сами (вид и единица — как у уже заведённых услуг)
+
+skladService (ISTRING name) = GROUP MAX Service s IF dataName(s) = name AND NOT archived(s);
+skladDeliveryService () = skladService('Доставка заказа');
+skladChargeService () = skladService('Доплата');
+
+skladNewService (ISTRING name) {
+    NEW s = Service {
+        dataName(s) <- name;
+        category(s) <- OVERRIDE category(skladDeliveryService()), category(skladChargeService()),
+                                (GROUP MAX category(Service x)), (GROUP MAX Category c IF c IS Category);
+        uom(s) <- OVERRIDE uom(skladDeliveryService()), uom(skladChargeService()), (GROUP MAX uom(Service x));
+    }
+}
+
+skladEnsureServices () {
+    NEWSESSION {
+        IF NOT skladDeliveryService() THEN skladNewService('Доставка заказа');
+        IF NOT skladChargeService() THEN skladNewService('Доплата');
+        APPLY;
+    }
+}
+
+// ---- Новая стоимость доставки ← inbox.reprices {id, order, amount, old}: склад пересчитал её по коробкам (сайт уже
+// поменял). Строка-услуга со словом «доставк» получает новую сумму (скидка снимается), нет строки — добавляется
+// «Доставка заказа». Отметка (заказ + номер пересчёта) хранится: повтор не меняет заказ второй раз. → push.ack.reprices
+
+skladRepriceDone 'Пересчёт доставки со склада' = DATA BOOLEAN (Sales.Order, INTEGER);
+skladDeliveryLine (Sales.Order o) = GROUP MIN Sales.OrderLine l IF order(l) = o AND isService(l) AND isISubstring(nameItem(l), 'доставк');
+
+dvId = DATA LOCAL NESTED INTEGER (INTEGER);
+dvOrder = DATA LOCAL NESTED STRING[36] (INTEGER);
+dvAmount = DATA LOCAL NESTED NUMERIC[12,2] (INTEGER);
+dvOld = DATA LOCAL NESTED NUMERIC[12,2] (INTEGER);
+dvOk = DATA LOCAL NESTED BOOLEAN (INTEGER);
+dvError = DATA LOCAL NESTED STRING[240] (INTEGER);
+
+FORM skladRepricesIn
+    OBJECTS items = INTEGER EXTID 'reprices'
+    PROPERTIES(items) id = dvId, order = dvOrder, amount = dvAmount, old = dvOld
+;
+
+skladApplyReprice (INTEGER i, Sales.Order o) {
+    IF skladDeliveryLine(o) THEN FOR Sales.OrderLine l = skladDeliveryLine(o) DO {
+        IF NOT quantity(l) > 0 THEN quantity(l) <- 1.0;
+        discount(l) <- NULL;
+        discountPrice(l) <- NULL;
+        price(l) <- NUMERIC[10,2](dvAmount(i) / quantity(l));
+    } ELSE NEW l = Sales.OrderLine {
+        order(l) <- o;
+        item(l) <- skladDeliveryService();
+        quantity(l) <- 1.0;
+        price(l) <- NUMERIC[10,2](dvAmount(i));
+    }
+    note(o) <- ISTRING(CONCAT '\n', note(o), 'Доставка пересчитана складом по коробкам: ' + dvOld(i) + ' → ' + dvAmount(i) + ' ₽');
+    skladRepriceDone(o, dvId(i)) <- TRUE;
+}
+
+skladReceiveReprices () {
+    IMPORT skladRepricesIn JSON FROM skladInbox();
+    IF NOT (GROUP SUM 1 IF dvId(INTEGER i)) THEN RETURN;
+    skladEnsureServices();
+
+    FOR dvId(INTEGER i) ORDER i DO {
+        IF NOT skladOrder(dvOrder(i)) THEN
+            dvError(i) <- 'Заказа нет в учёте';
+        ELSE IF skladRepriceDone(skladOrder(dvOrder(i)), dvId(i)) THEN
+            dvOk(i) <- TRUE;
+        ELSE NEWSESSION {
+            skladApplyReprice(i, skladOrder(dvOrder(i)));
+            APPLY;
+            IF canceled() THEN
+                dvError(i) <- STRING[240](OVERRIDE applyMessage(), 'Доставка не записана');
+            ELSE
+                dvOk(i) <- TRUE;
+        }
+    }
+    skladAckReprices() <- JSON FROM items = (JSON FROM id = dvId(INTEGER i), ok = dvOk(i), error = dvError(i) WHERE dvOk(i) OR dvError(i) ORDER i);
+}
+
+// ---- Доплата с телефона ← inbox.charges {id, op: add|del, order, amount, reason, author}: add — строка «Доплата»
+// (в описании строки — за что), del — эта строка убирается. Доплата хранится (заказ + номер на сервере): повтор
+// ничего не удваивает. → push.ack.charges {id, ok, error}
+
+CLASS SkladCharge 'Доплата со склада';
+TABLE skladCharge (SkladCharge);
+id 'Номер на сервере' = DATA INTEGER (SkladCharge);
+order 'Заказ' = DATA Sales.Order (SkladCharge) NONULL DELETE INDEXED;
+skladCharge (Sales.Order o, INTEGER id) = GROUP AGGR SkladCharge c BY order(c), id(c);
+line = DATA Sales.OrderLine (SkladCharge);
+amount 'Сумма' = DATA NUMERIC[12,2] (SkladCharge);
+reason 'За что' = DATA ISTRING[100] (SkladCharge) CHARWIDTH 20;
+author 'Кто' = DATA ISTRING[100] (SkladCharge);
+dateTime 'Когда' = DATA DATETIME (SkladCharge);
+removed 'Убрана' = DATA DATETIME (SkladCharge);
+
+chId = DATA LOCAL NESTED INTEGER (INTEGER);
+chOp = DATA LOCAL NESTED STRING[10] (INTEGER);
+chOrder = DATA LOCAL NESTED STRING[36] (INTEGER);
+chAmount = DATA LOCAL NESTED NUMERIC[12,2] (INTEGER);
+chReason = DATA LOCAL NESTED ISTRING[100] (INTEGER);
+chAuthor = DATA LOCAL NESTED ISTRING[100] (INTEGER);
+chOk = DATA LOCAL NESTED BOOLEAN (INTEGER);
+chError = DATA LOCAL NESTED STRING[240] (INTEGER);
+
+FORM skladChargesIn
+    OBJECTS items = INTEGER EXTID 'charges'
+    PROPERTIES(items) id = chId, op = chOp, order = chOrder, amount = chAmount, reason = chReason, author = chAuthor
+;
+
+skladAddCharge (INTEGER i, Sales.Order o) {
+    NEW l = Sales.OrderLine {
+        order(l) <- o;
+        item(l) <- skladChargeService();
+        description(l) <- chReason(i);
+        quantity(l) <- 1.0;
+        price(l) <- NUMERIC[10,2](chAmount(i));
+        NEW c = SkladCharge {
+            id(c) <- chId(i);
+            order(c) <- o;
+            line(c) <- l;
+            amount(c) <- chAmount(i);
+            reason(c) <- chReason(i);
+            author(c) <- chAuthor(i);
+            dateTime(c) <- currentDateTime();
+        }
+    }
+    note(o) <- ISTRING(CONCAT '\n', note(o), 'Доплата со склада (' + chAuthor(i) + '): ' + chReason(i) + ' — ' + chAmount(i) + ' ₽');
+}
+
+skladDropCharge (SkladCharge c) {
+    note(order(c)) <- ISTRING(CONCAT '\n', note(order(c)), 'Доплата снята со склада: ' + reason(c) + ' — ' + amount(c) + ' ₽');
+    DELETE Sales.OrderLine l WHERE l = line(c);
+    removed(c) <- currentDateTime();
+}
+
+skladReceiveCharges () {
+    IMPORT skladChargesIn JSON FROM skladInbox();
+    IF NOT (GROUP SUM 1 IF chId(INTEGER i)) THEN RETURN;
+    skladEnsureServices();
+
+    FOR chId(INTEGER i) ORDER i DO {
+        LOCAL NESTED o = Sales.Order (); // NESTED: нужен и внутри NEWSESSION
+        o() <- skladOrder(chOrder(i));
+        IF NOT o() THEN
+            chError(i) <- 'Заказа нет в учёте';
+        ELSE IF chOp(i) = 'del' THEN {
+            IF NOT skladCharge(o(), chId(i)) OR removed(skladCharge(o(), chId(i))) THEN
+                chOk(i) <- TRUE; // не дописывали или уже убрали
+            ELSE NEWSESSION {
+                skladDropCharge(skladCharge(o(), chId(i)));
+                APPLY;
+                IF canceled() THEN chError(i) <- STRING[240](OVERRIDE applyMessage(), 'Доплата не убрана');
+                ELSE chOk(i) <- TRUE;
+            }
+        } ELSE IF skladCharge(o(), chId(i)) THEN
+            chOk(i) <- TRUE;
+        ELSE IF NOT (chAmount(i) > 0) THEN
+            chError(i) <- 'Неверная сумма';
+        ELSE NEWSESSION {
+            skladAddCharge(i, o());
+            APPLY;
+            IF canceled() THEN chError(i) <- STRING[240](OVERRIDE applyMessage(), 'Доплата не записана');
+            ELSE chOk(i) <- TRUE;
+        }
+    }
+    skladAckCharges() <- JSON FROM items = (JSON FROM id = chId(INTEGER i), ok = chOk(i), error = chError(i) WHERE chOk(i) OR chError(i) ORDER i);
+}
+
+EXTEND FORM Sales.order
+    OBJECTS sc = SkladCharge
+    PROPERTIES(sc) READONLY dateTime, author, reason, amount, removed
+    FILTERS order(sc) = o
+;
+
+DESIGN Sales.order {
+    sklad {
+        MOVE BOX(sc);
+    }
+}
