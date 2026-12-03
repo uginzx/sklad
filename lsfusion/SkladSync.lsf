@@ -19,12 +19,15 @@ skladPush () {
         ack = (JSON FROM drafts = skladAckDrafts(), order_adds = skladAckAdds(), results = skladAckResults(),
                cells = skladAckCells(), dims = skladAckDims(), product_photos = skladAckPhotos(),
                inventories = skladAckInventories(), photo_dels = skladAckPhotoDels(),
-               reprices = skladAckReprices(), charges = skladAckCharges()),
+               reprices = skladAckReprices(), charges = skladAckCharges(), customer_edits = skladAckCustomerEdits()),
         pricetypes = ((JSON FROM items = (JSON FROM guid = guid(Sales.PriceType t), name = name(t)
                                          WHERE skladOrderPriceType(t) ORDER name(t), t)) IF skladPushPriceTypes()),
         customers = (JSON FROM full = skladFull(),
                      items = (JSON FROM guid = guid(Partner p), name = name(p), phone = (OVERRIDE phone(p), ''),
-                              inn = (OVERRIDE inn(p), '') WHERE skladPushHash(p) ORDER p)),
+                              inn = (OVERRIDE inn(p), ''), kind = skladKind(p), kpp = (OVERRIDE kpp(p AS LegalEntity), ''),
+                              email = (OVERRIDE email(p), ''), address = (OVERRIDE address(p), ''),
+                              price_type = (OVERRIDE guid(priceType(p)), ''), last = skladLastOrder(p)
+                              WHERE skladPushHash(p) ORDER p)),
         customers_remove = (JSON FROM value = STRING[36] gc WHERE skladGoneCustomer(gc) ORDER gc),
         orders = JSON(skladOrdersOut),
         orders_remove = (JSON FROM value = STRING[36] go WHERE skladGoneOrder(go) ORDER go),
@@ -61,6 +64,7 @@ skladSyncPass () {
     NEWSESSION TRY { skladReceiveResults(); skladOk(r'results'); } CATCH skladFail(r'results', messageCaughtException());
     NEWSESSION TRY { skladReceiveReprices(); skladOk(r'reprices'); } CATCH skladFail(r'reprices', messageCaughtException());
     NEWSESSION TRY { skladReceiveCharges(); skladOk(r'charges'); } CATCH skladFail(r'charges', messageCaughtException());
+    NEWSESSION TRY { skladReceiveCustomerEdits(); skladOk(r'customer_edits'); } CATCH skladFail(r'customer_edits', messageCaughtException());
     NEWSESSION TRY { skladReceiveCells(); skladOk(r'cells'); } CATCH skladFail(r'cells', messageCaughtException());
     NEWSESSION TRY { skladReceiveDims(); skladOk(r'dims'); } CATCH skladFail(r'dims', messageCaughtException());
     NEWSESSION TRY { skladReceivePhotos(); skladOk(r'photos'); } CATCH skladFail(r'photos', messageCaughtException());

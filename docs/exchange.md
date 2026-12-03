@@ -10,7 +10,9 @@
   - Сборка: `line` (сколько собрано по строке — абсолютное значение), `finish`.
   - Ячейки: `place`, `unplace`.
   - Товар: `dims` (вес и габариты), `photo_del`.
-  - Заказ: `order_add` (дозаказ), `order_hide` / `order_unhide`, `order_new` (новый заказ).
+  - Заказ: `order_add` (дозаказ), `order_hide` / `order_unhide`, `order_new` (новый заказ; новый покупатель — `customer_new` {kind: person|company|ip, name, full_name, phone, email, address, inn, kpp, ogrn, legal_address}).
+  - Покупатель: `customer_edit` {customer, name?, phone?, email?, address?} — уходят только изменённые поля.
+- **Подсказки DaData** (нужна сеть): `GET /api/dadata/party?q=<ИНН или название>`, `GET /api/dadata/address?q=` — сервер ходит в DaData с ключом из `config.php` (`dadata.key`); без ключа — 503, поля заполняются вручную.
   - Доплата: `charge` {amount, reason}, `charge_del`.
   - Пересчёт: `inv_*`.
   - Сервер отклоняет действие с причиной в `rejected`. Телефон убирает его из очереди и показывает на плашке «Не принято сервером».
@@ -26,7 +28,8 @@
 | заказы к сборке: строки и `services` [{name, sum}] — доставка и услуги | `POST orders` (полный список раз в минуту) | `push.orders` (изменения и `orders_remove`) |
 | итоги сборки | `GET results` → `POST ack` | `inbox.results` → `ack.results` |
 | фото коробки | `GET photo/<id>` | `GET photo/<id>` |
-| новые заказы из приложения | `GET drafts` → `POST drafts_ack`; `customers`, `pricetypes` | `inbox.drafts`, `push.customers`, `push.pricetypes` |
+| новые заказы из приложения | `GET drafts` → `POST drafts_ack`; `customers` (с `kind`, `kpp`, `email`, `address`, `price_type`, `last`), `pricetypes` | `inbox.drafts`, `push.customers`, `push.pricetypes` |
+| правки покупателей: `fields` — какие поля поменять | `GET customer_edits` → `POST customer_edits_ack` | `inbox.customer_edits` → `ack.customer_edits` |
 | дозаказы | `GET order_adds` → `POST order_adds_ack` | `inbox.order_adds` |
 | доплаты: `op` add/del | `GET charges` → `POST charges_ack` | `inbox.charges` |
 | новая стоимость доставки | `GET reprices` → `POST reprices_ack` | `inbox.reprices` |

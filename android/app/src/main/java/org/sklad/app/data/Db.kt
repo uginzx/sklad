@@ -10,7 +10,7 @@ import org.json.JSONObject
  * Локальная копия склада. Экраны читают только её — в сеть за данными не ходят.
  * queue — действия кладовщика, ещё не принятые сервером (по порядку).
  */
-class Db(context: Context) : SQLiteOpenHelper(context, "sklad.db", null, 6) {
+class Db(context: Context) : SQLiteOpenHelper(context, "sklad.db", null, 7) {
 
     override fun onConfigure(db: SQLiteDatabase) {
         db.enableWriteAheadLogging()
@@ -31,6 +31,16 @@ class Db(context: Context) : SQLiteOpenHelper(context, "sklad.db", null, 6) {
         createV3(db)
         createV4(db)
         createV5(db)
+        createV7(db)
+    }
+
+    /** Покупатель подробнее: вид, КПП, почта, адрес, вид цен, последний заказ; pkey — телефон для поиска дублей. */
+    private fun createV7(db: SQLiteDatabase) {
+        listOf("kind", "kpp", "email", "address", "price_type", "last", "pkey").forEach {
+            db.execSQL("ALTER TABLE customers ADD COLUMN $it TEXT NOT NULL DEFAULT ''")
+        }
+        db.execSQL("CREATE INDEX customers_p ON customers(pkey)")
+        db.execSQL("CREATE INDEX customers_i ON customers(inn)")
     }
 
     /** Инвентаризация: пересчёты и их строки — как пришли с сервера (json), поверх — свои неотправленные счёты. Код — в Inventory.kt. */
@@ -80,6 +90,11 @@ class Db(context: Context) : SQLiteOpenHelper(context, "sklad.db", null, 6) {
         if (oldVersion < 6) {
             // Вес и габариты: у уже загруженных товаров их нет — загружаем всё заново (очередь не трогаем).
             listOf("weight", "length", "width", "height").forEach { db.execSQL("ALTER TABLE products ADD COLUMN $it REAL NOT NULL DEFAULT 0") }
+            db.execSQL("DELETE FROM meta WHERE k = 'ver'")
+        }
+        if (oldVersion < 7) {
+            // Новые поля покупателей: загружаем всё заново (очередь не трогаем).
+            createV7(db)
             db.execSQL("DELETE FROM meta WHERE k = 'ver'")
         }
     }
@@ -236,13 +251,42 @@ class Db(context: Context) : SQLiteOpenHelper(context, "sklad.db", null, 6) {
 
     // ---------- новые заказы ----------
 
+    /** Поиск по имени, телефону (и цифрами без пробелов), ИНН, почте. */
     fun customers(text: String, limit: Int = 100): List<Customer> {
         val words = text.lowercase().split(' ').filter { it.isNotBlank() }.take(5)
         val where = words.map { "search LIKE ?" }.ifEmpty { listOf("1") }.joinToString(" AND ")
-        return readableDatabase.rawQuery(
-            "SELECT guid, name, phone, inn FROM customers WHERE $where ORDER BY name COLLATE NOCASE LIMIT $limit",
-            words.map { "%$it%" }.toTypedArray(),
-        ).use { c -> buildList { while (c.moveToNext()) add(Customer(c.getString(0), c.getString(1), c.getString(2), c.getString(3))) } }
+        return readCustomers("$where ORDER BY name COLLATE NOCASE LIMIT $limit", words.map { "%$it%" })
+    }
+
+    /** Покупатели с последними заказами — сверху списка. */
+    fun recentCustomers(limit: Int = 15): List<Customer> = readCustomers("last <> '' ORDER BY last DESC, name COLLATE NOCASE LIMIT $limit", emptyList())
+
+    /** Возможные дубли нового покупателя: тот же телефон или ИНН (с КПП — если оба указаны). */
+    fun customerDups(phone: String, inn: String, kpp: String): List<Customer> {
+        val key = phoneKey(phone)
+        val byPhone = if (key.length >= 10) readCustomers("pkey = ? LIMIT 5", listOf(key)) else emptyList()
+        val byInn = if (inn.length >= 10) readCustomers("inn = ? LIMIT 5", listOf(inn)).filter { kpp.isBlank() || it.kpp.isBlank() || it.kpp == kpp } else emptyList()
+        return (byInn + byPhone).distinctBy { it.guid }
+    }
+
+    fun customer(guid: String): Customer? = readCustomers("guid = ?", listOf(guid)).firstOrNull()
+
+    /** Записать покупателя (из синхронизации или после правки на телефоне). */
+    fun saveCustomer(c: Customer) {
+        val search = listOf(c.name, c.phone, c.phone.filter { it.isDigit() }, c.inn, c.email).joinToString(" ").lowercase()
+        writableDatabase.execSQL(
+            "INSERT OR REPLACE INTO customers (guid, name, phone, inn, kind, kpp, email, address, price_type, last, pkey, search) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            arrayOf(c.guid, c.name, c.phone, c.inn, c.kind, c.kpp, c.email, c.address, c.priceType, c.last, phoneKey(c.phone), search),
+        )
+    }
+
+    private fun readCustomers(where: String, args: List<String>): List<Customer> = readableDatabase.rawQuery(
+        "SELECT guid, name, phone, inn, kind, kpp, email, address, price_type, last FROM customers WHERE $where", args.toTypedArray(),
+    ).use { c ->
+        buildList {
+            while (c.moveToNext()) add(Customer(c.getString(0), c.getString(1), c.getString(2), c.getString(3), c.getString(4),
+                c.getString(5), c.getString(6), c.getString(7), c.getString(8), c.getString(9)))
+        }
     }
 
     fun priceTypes(): List<PriceType> =

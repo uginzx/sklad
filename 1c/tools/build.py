@@ -20,7 +20,7 @@ import brace, rehash, v8c
 NAME = 'СкладСборка'
 SYNONYM = 'Склад: сборка заказов'
 PREFIX = 'СкладСборка_'
-VERSION = '1.12.0'
+VERSION = '1.13.0'
 MODULE = 'СкладСборка_Обмен'
 JOB = 'СкладСборка_Обмен'
 

@@ -12,12 +12,16 @@ declare(strict_types=1);
  * если подтверждение не дошло, 1С при повторе находит уже созданное и дублей не делает.
  *
  * 1С:
- *   POST /api/1c/customers  {items:[{guid,name,phone,inn,deleted}], full}
+ *   POST /api/1c/customers  {items:[{guid,name,phone,inn,kind,kpp,email,address,price_type,last,deleted}], full}
+ *        kind: person|company|ip; price_type — вид цен покупателя (договор); last — дата последнего заказа
  *   POST /api/1c/pricetypes {items:[{guid,name}]}            — полный список
  *   GET  /api/1c/drafts                                       — черновики, ждущие создания
  *   POST /api/1c/drafts_ack {items:[{uuid,number}|{uuid,error}]}
- * Телефон (события): order_new, order_drop. Сущности синхронизации: customer, pricetype, draft.
+ * Телефон (события): order_new, order_drop, customer_edit. Сущности синхронизации: customer, pricetype, draft.
+ * Новый покупатель, правка покупателя, DaData — customers.php.
  */
+
+require_once __DIR__ . '/customers.php';
 
 function c1_customers(array $in): array
 {
@@ -45,14 +49,18 @@ function c1_customers(array $in): array
             str_cut($it['phone'] ?? '', 50),
             str_cut($it['inn'] ?? '', 20),
             empty($it['deleted']) ? 0 : 1,
+            ...customer_extra_in($it),
         ];
         $hash = md5(serialize($row));
         if (($known[$guid] ?? '') === $hash) {
             continue;
         }
         q(
-            'INSERT INTO customers (guid, name, phone, inn, deleted, hash) VALUES (?, ?, ?, ?, ?, ?)
-             ON DUPLICATE KEY UPDATE name = VALUES(name), phone = VALUES(phone), inn = VALUES(inn), deleted = VALUES(deleted), hash = VALUES(hash)',
+            'INSERT INTO customers (guid, name, phone, inn, deleted, kind, kpp, email, address, price_type, last_order, hash)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON DUPLICATE KEY UPDATE name = VALUES(name), phone = VALUES(phone), inn = VALUES(inn), deleted = VALUES(deleted),
+               kind = VALUES(kind), kpp = VALUES(kpp), email = VALUES(email), address = VALUES(address),
+               price_type = VALUES(price_type), last_order = VALUES(last_order), hash = VALUES(hash)',
             [...$row, $hash],
         );
         touch_entity('customer', $guid);
@@ -113,7 +121,9 @@ function c1_drafts(): array
             'author' => $d['author'],
             'created_at' => $d['created_at'],
             'customer' => $p['customer'],          // guid контрагента
-            'customer_new' => $p['customer_new'],  // null или {name, phone} — завести контрагента со ссылкой customer
+            // null или {kind, name, full_name, phone, email, address, inn, kpp, ogrn, legal_address} — завести контрагента
+            // со ссылкой customer; если в учёте уже есть контрагент с этим ИНН (и КПП) — взять его
+            'customer_new' => $p['customer_new'],
             'price_type' => $p['price_type'],
             'comment' => $p['comment'],
             'lines' => $p['lines'],                // [{guid, qty, price}]
@@ -149,7 +159,10 @@ function sync_customers(array $keys): array
         return [];
     }
     $out = [];
-    foreach (q('SELECT guid, name, phone, inn FROM customers WHERE deleted = 0 AND guid IN (' . in_list($keys) . ')', $keys) as $c) {
+    foreach (q('SELECT guid, name, phone, inn, kind, kpp, email, address, price_type, last_order FROM customers
+                WHERE deleted = 0 AND guid IN (' . in_list($keys) . ')', $keys) as $c) {
+        $c['last'] = (string)$c['last_order'];
+        unset($c['last_order']);
         $out[$c['guid']] = $c;
     }
     return $out;
@@ -198,7 +211,7 @@ function sync_drafts(array $keys): array
 }
 
 /**
- * Новый заказ. {uuid, customer: guid, customer_new?: {name, phone}, price_type, comment, lines: [{guid, qty, price}]}
+ * Новый заказ. {uuid, customer: guid, customer_new?: {kind, name, …} (customer_new_in), price_type, comment, lines: [{guid, qty, price}]}
  * uuid события становится ссылкой документа в 1С.
  */
 function ev_order_new(array $user, array $ev): void
@@ -207,10 +220,7 @@ function ev_order_new(array $user, array $ev): void
     $customer = need_guid($ev['customer'] ?? '', 'покупатель');
     $new = null;
     if (is_array($ev['customer_new'] ?? null)) {
-        $new = ['name' => str_cut($ev['customer_new']['name'] ?? '', 200), 'phone' => str_cut($ev['customer_new']['phone'] ?? '', 50)];
-        if (mb_strlen($new['name']) < 2) {
-            throw new HttpError(400, 'не указано имя нового покупателя');
-        }
+        $new = customer_new_in($ev['customer_new']);
         $name = $new['name'];
     } else {
         $name = q('SELECT name FROM customers WHERE guid = ? AND deleted = 0', [$customer])->fetchColumn();

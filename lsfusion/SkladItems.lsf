@@ -3,7 +3,7 @@
 MODULE SkladItems;
 
 REQUIRE Sklad, BarCode, Uom, ItemAttribute, SalesPricelistValue, SalesOrderShipment, PartnerSales,
-        LegalEntityRu, SkladModel;
+        LegalEntityRu, Individual, SkladModel;
 
 NAMESPACE Sklad;
 
@@ -77,7 +77,12 @@ skladSentPriceTypes 'Виды цен на складе' = DATA STRING[32] ();
 skladPushPriceTypes = DATA LOCAL NESTED BOOLEAN ();
 
 skladCustomer (Partner p) = isCustomer(p) AND NOT archived(p);
-skladHash (Partner p) = skladMd5(CONCAT r'|', name(p), phone(p), inn(p));
+// вид для приложения: person — физлицо, ip — ИП (юрлицо с ИНН из 12 цифр, как при загрузке из 1С), company — организация
+skladKind (Partner p) = IF p IS Individual THEN 'person' ELSE IF length(inn(p)) = 12 THEN 'ip' ELSE 'company';
+// последний заказ покупателя: недавние покупатели в приложении сверху
+skladLastOrder (Partner p) = GROUP MAX toDate(dateTime(Sales.Order o)) BY customer(o);
+skladHash (Partner p) = skladMd5(CONCAT r'|', name(p), phone(p), inn(p), skladKind(p), kpp(p AS LegalEntity), email(p), address(p),
+                                 guid(priceType(p)), STRING(skladLastOrder(p)));
 skladSentCustomer 'Отпечаток покупателя на складе' = DATA STRING[32] (STRING[36]);
 skladPushHash = DATA LOCAL NESTED STRING[32] (Partner);
 skladGoneCustomer = DATA LOCAL NESTED BOOLEAN (STRING[36]);

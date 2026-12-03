@@ -58,6 +58,8 @@ function api_1c(string $method, array $parts): never
         'POST pricetypes' => json_out(c1_pricetypes(json_in())),
         'GET drafts'      => json_out(c1_drafts()),
         'POST drafts_ack' => json_out(c1_drafts_ack(json_in())),
+        'GET customer_edits'       => json_out(c1_customer_edits()),
+        'POST customer_edits_ack'  => json_out(c1_customer_edits_ack(json_in())),
         'GET inventories'      => json_out(c1_inventories()),
         'POST inventories_ack' => json_out(c1_inventories_ack(json_in())),
         default         => throw new HttpError(404, 'Нет такого метода обмена'),

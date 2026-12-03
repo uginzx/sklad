@@ -13,6 +13,7 @@ declare(strict_types=1);
  * POST /api/orders/<guid>/photo      — тело = JPEG, заголовок X-Photo-Uuid
  * POST /api/products/<guid>/photo    — снимок товара: тело = JPEG, заголовок X-Photo-Uuid
  * POST /api/cells {code, sort?, note?} — завести ячейку
+ * GET  /api/dadata/party?q=, /api/dadata/address?q= — подсказки DaData (customers.php)
  */
 
 require_once __DIR__ . '/inventory_calc.php';
@@ -44,6 +45,8 @@ function api_app(string $method, array $parts): never
         $method === 'POST' && $res === 'logout' => json_out(app_logout()),
         $res === 'orders' && in_array($parts[2] ?? '', ['shipping', 'ship', 'label', 'rate', 'reprice'], true) => api_ship($user, $method, (string)$parts[1], (string)$parts[2]),
         $res === 'boxes' => api_boxes($method, array_slice($parts, 1)),
+        $method === 'GET' && $res === 'dadata' && ($parts[1] ?? '') === 'party' => json_out(dadata_party((string)($_GET['q'] ?? ''))),
+        $method === 'GET' && $res === 'dadata' && ($parts[1] ?? '') === 'address' => json_out(dadata_address((string)($_GET['q'] ?? ''))),
         default => throw new HttpError(404, 'Нет такого метода'),
     };
 }
@@ -320,6 +323,7 @@ function app_events(array $user, array $in): array
                 'photo_del' => ev_photo_del($user, $ev),
                 'order_new' => ev_order_new($user, $ev),
                 'order_drop' => ev_order_drop($ev),
+                'customer_edit' => ev_customer_edit($user, $ev),
                 'inv_new' => ev_inv_new($user, $ev),
                 'inv_count' => ev_inv_count($user, $ev),
                 'inv_zero' => ev_inv_zero($ev),

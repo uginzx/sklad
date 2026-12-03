@@ -79,6 +79,7 @@ skladAckInventories = DATA LOCAL NESTED JSON ();
 skladAckPhotoDels = DATA LOCAL NESTED JSON ();
 skladAckReprices = DATA LOCAL NESTED JSON ();
 skladAckCharges = DATA LOCAL NESTED JSON ();
+skladAckCustomerEdits = DATA LOCAL NESTED JSON ();
 // полная сверка в этом проходе (раз в сутки): уходит всё, а не только изменившееся
 skladFull = DATA LOCAL NESTED BOOLEAN ();
 

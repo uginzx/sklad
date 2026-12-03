@@ -369,11 +369,10 @@ class Repo(context: Context) {
                         else w.execSQL("INSERT OR REPLACE INTO orders (guid, json) VALUES (?, ?)", arrayOf(key, d.toString()))
                         touchedOrders += key
                     }
-                    "customer" -> if (d == null) w.delete("customers", "guid = ?", arrayOf(key)) else {
-                        val search = listOf(d.optString("name"), d.optString("phone"), d.optString("inn")).joinToString(" ").lowercase()
-                        w.execSQL("INSERT OR REPLACE INTO customers (guid, name, phone, inn, search) VALUES (?, ?, ?, ?, ?)",
-                            arrayOf(key, d.optString("name"), d.optString("phone"), d.optString("inn"), search))
-                    }
+                    "customer" -> if (d == null) w.delete("customers", "guid = ?", arrayOf(key)) else db.saveCustomer(Customer(
+                        key, d.optString("name"), d.optString("phone"), d.optString("inn"), d.optString("kind"), d.optString("kpp"),
+                        d.optString("email"), d.optString("address"), d.optString("price_type"), d.optString("last"),
+                    ))
                     "pricetype" -> if (d == null) w.delete("price_types", "guid = ?", arrayOf(key))
                     else w.execSQL("INSERT OR REPLACE INTO price_types (guid, name) VALUES (?, ?)", arrayOf(key, d.optString("name")))
                     "draft" -> if (d == null) w.delete("drafts", "uuid = ?", arrayOf(key))
@@ -428,6 +427,7 @@ class Repo(context: Context) {
             "unplace" -> "Удаление из ячейки"
             "photo_del" -> "$head: удаление фото"
             "order_new" -> "Новый заказ для «${ev.optString("customer_name")}»"
+            "customer_edit" -> "Правка покупателя «${ev.optString("customer_name")}»"
             "order_drop" -> "Отмена нового заказа"
             "inv_new" -> "Новый пересчёт «${ev.optString("maker")}»"
             "inv_count", "inv_zero", "inv_finish", "inv_retry", "inv_unknown" -> {
@@ -612,23 +612,59 @@ class Repo(context: Context) {
     // ---------- новые заказы ----------
 
     /**
-     * Создать заказ. customer — из списка 1С, либо null и тогда newName/newPhone — новый покупатель.
-     * uuid действия станет ссылкой документа в 1С; до ответа сервера заказ виден как «отправляется».
+     * Создать заказ. customer — из списка учёта, либо null и тогда new — новый покупатель.
+     * uuid действия станет ссылкой документа в учёте; до ответа сервера заказ виден как «отправляется».
      */
-    fun createOrder(customer: Customer?, newName: String, newPhone: String, type: PriceType, comment: String, lines: List<NewLine>) {
+    fun createOrder(customer: Customer?, new: NewCustomer?, type: PriceType, comment: String, lines: List<NewLine>) {
         val uuid = UUID.randomUUID().toString()
-        val name = customer?.name ?: newName.trim()
+        val name = customer?.name ?: new?.name?.trim().orEmpty()
         val ev = JSONObject().put("uuid", uuid).put("type", "order_new").put("ts", iso.format(Date()))
             .put("customer", customer?.guid ?: UUID.randomUUID().toString())
             .put("customer_name", name)
             .put("price_type", type.guid).put("comment", comment.trim())
             .put("lines", JSONArray().apply { lines.forEach { put(JSONObject().put("guid", it.product.guid).put("qty", it.qty).put("price", it.price)) } })
-        if (customer == null) ev.put("customer_new", JSONObject().put("name", name).put("phone", newPhone.trim()))
+        if (customer == null && new != null) ev.put("customer_new", new.toJson())
         db.enqueue(uuid, "event", null, ev.toString())
+        // Покупатель поднимается в «недавние» сразу, не дожидаясь выгрузки учёта.
+        if (customer != null) db.saveCustomer(customer.copy(last = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())))
         val now = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())
         db.saveDraft(uuid, Draft(uuid, "pending", "", "", now, _user.value ?: "", name, comment.trim(), lines.size, lines.sumOf { it.qty * it.price }).toJson().toString())
         bump()
         kick()
+    }
+
+    /** Правка покупателя: уходят только изменённые поля; на телефоне — сразу. Вернёт покупателя с правкой. */
+    fun editCustomer(c: Customer, name: String, phone: String, email: String, address: String): Customer {
+        val upd = c.copy(name = name.trim(), phone = phone.trim(), email = email.trim(), address = address.trim())
+        if (upd == c) return c
+        event("customer_edit", null) {
+            put("customer", c.guid); put("customer_name", upd.name)
+            if (upd.name != c.name) put("name", upd.name)
+            if (upd.phone != c.phone) put("phone", upd.phone)
+            if (upd.email != c.email) put("email", upd.email)
+            if (upd.address != c.address) put("address", upd.address)
+        }
+        db.saveCustomer(upd)
+        bump()
+        return upd
+    }
+
+    /** Организация или ИП по ИНН или части названия (DaData через сервер). Нужна сеть. */
+    suspend fun findParty(q: String): List<Party> = withContext(Dispatchers.IO) {
+        val a = api.get("/api/dadata/party?q=" + java.net.URLEncoder.encode(q.trim(), "UTF-8")).optJSONArray("items") ?: JSONArray()
+        (0 until a.length()).map { i ->
+            val o = a.getJSONObject(i)
+            Party(o.optString("kind"), o.optString("name"), o.optString("full_name"), o.optString("inn"), o.optString("kpp"),
+                o.optString("ogrn"), o.optString("address"), o.optString("status"), o.optString("manager"))
+        }
+    }
+
+    /** Подсказки адреса (DaData через сервер). Нет сети — пустой список. */
+    suspend fun findAddress(q: String): List<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val a = api.get("/api/dadata/address?q=" + java.net.URLEncoder.encode(q.trim(), "UTF-8")).optJSONArray("items") ?: JSONArray()
+            (0 until a.length()).map { a.getJSONObject(it).optString("value") }.filter { it.isNotBlank() }
+        }.getOrDefault(emptyList())
     }
 
     /** Убрать несозданный заказ из списка (retry — отправить в 1С ещё раз после ошибки). */

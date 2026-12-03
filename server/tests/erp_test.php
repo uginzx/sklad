@@ -176,6 +176,22 @@ function test_charges_and_reprices_via_erp(): void
     t_eq(erp_empty(erp_collect()), true, 'больше нечего забирать');
 }
 
+function test_customer_edits_via_erp(): void
+{
+    t_reset();
+    q('INSERT INTO users (name, pin_hash) VALUES ("Кладовщик", "")');
+    $u = ['id' => (int)db()->lastInsertId(), 'name' => 'Кладовщик'];
+    $c = 'a1b2c3d4-0000-0000-0000-0000000000f1';
+    erp_push(['customers' => ['items' => [['guid' => $c, 'name' => 'Иванов', 'phone' => '1', 'inn' => '', 'kind' => 'person']]]]);
+    app_events($u, ['events' => [['uuid' => 'a1b2c3d4-0000-4000-8000-0000000000f2', 'type' => 'customer_edit', 'customer' => $c, 'email' => '']]]);
+    t_eq(erp_collect()['customer_edits'], [], 'почта и так пустая — правки нет');
+    app_events($u, ['events' => [['uuid' => 'a1b2c3d4-0000-4000-8000-0000000000f3', 'type' => 'customer_edit', 'customer' => $c, 'phone' => '2']]]);
+    $e = erp_collect()['customer_edits'];
+    t_eq([$e[0]['fields'], $e[0]['phone']], ['phone', '2'], 'правка в inbox');
+    $r = erp_push(['ack' => ['customer_edits' => ['items' => [['id' => $e[0]['id'], 'ok' => true]]]]]);
+    t_eq([$r['ack']['customer_edits']['acked'], erp_collect()['customer_edits']], [1, []], 'подтверждена');
+}
+
 test_products_delta();
 test_orders_delta_and_remove();
 test_inbox_and_ack();
@@ -185,3 +201,4 @@ test_photo_dels_and_names();
 test_order_adds_via_erp();
 test_bad_part();
 test_charges_and_reprices_via_erp();
+test_customer_edits_via_erp();

@@ -3,7 +3,7 @@
 MODULE SkladOrders;
 
 REQUIRE SkladItems, SalesOrderConfirmed, SalesOrderPricelist, SalesOrderShipment, SalesOrderType,
-        Individual, PartnerSales, Company, ServiceP;
+        Individual, IndividualRu, PartnerSales, Company, ServiceP;
 
 NAMESPACE Sklad;
 
@@ -198,6 +198,15 @@ dfAuthor = DATA LOCAL NESTED ISTRING[100] (INTEGER);
 dfCustomer = DATA LOCAL NESTED STRING[36] (INTEGER);
 dfNewName = DATA LOCAL NESTED ISTRING[200] (INTEGER);
 dfNewPhone = DATA LOCAL NESTED ISTRING[50] (INTEGER);
+// новый покупатель подробнее (приложение 0.17.0): kind person|company|ip, реквизиты — из DaData или вручную
+dfNewKind = DATA LOCAL NESTED STRING[10] (INTEGER);
+dfNewFullName = DATA LOCAL NESTED ISTRING[500] (INTEGER);
+dfNewEmail = DATA LOCAL NESTED ISTRING[100] (INTEGER);
+dfNewAddress = DATA LOCAL NESTED ISTRING[500] (INTEGER);
+dfNewInn = DATA LOCAL NESTED STRING[12] (INTEGER);
+dfNewKpp = DATA LOCAL NESTED STRING[9] (INTEGER);
+dfNewOgrn = DATA LOCAL NESTED STRING[15] (INTEGER);
+dfNewLegalAddress = DATA LOCAL NESTED ISTRING[500] (INTEGER);
 dfPriceType = DATA LOCAL NESTED STRING[36] (INTEGER);
 dfComment = DATA LOCAL NESTED TEXT (INTEGER);
 dlDraft = DATA LOCAL NESTED INTEGER (INTEGER);
@@ -210,7 +219,10 @@ GROUP customer_new;
 FORM skladDraftsIn
     OBJECTS items = INTEGER EXTID 'drafts'
     PROPERTIES(items) uuid = dfUuid, author = dfAuthor, customer = dfCustomer, price_type = dfPriceType, comment = dfComment
-    PROPERTIES(items) IN customer_new newName = dfNewName EXTID 'name', newPhone = dfNewPhone EXTID 'phone'
+    PROPERTIES(items) IN customer_new newName = dfNewName EXTID 'name', newPhone = dfNewPhone EXTID 'phone',
+                      newKind = dfNewKind EXTID 'kind', newFullName = dfNewFullName EXTID 'full_name',
+                      newEmail = dfNewEmail EXTID 'email', newAddress = dfNewAddress EXTID 'address', newInn = dfNewInn EXTID 'inn',
+                      newKpp = dfNewKpp EXTID 'kpp', newOgrn = dfNewOgrn EXTID 'ogrn', newLegalAddress = dfNewLegalAddress EXTID 'legal_address'
 
     OBJECTS lines = INTEGER
     PROPERTIES(lines) lineGuid = dlGuid EXTID 'guid', qty = dlQty, price = dlPrice
@@ -220,32 +232,55 @@ FORM skladDraftsIn
 dfNumber = DATA LOCAL NESTED STRING[50] (INTEGER);
 dfError = DATA LOCAL NESTED STRING[250] (INTEGER);
 
+// такой ИНН (и КПП, если оба указаны) уже есть в учёте — заказ на него, дубль не заводим
+skladInnPartner (INTEGER i) = GROUP MAX Partner p IF dfNewInn(i) != '' AND inn(p) = dfNewInn(i) AND NOT archived(p)
+    AND (NOT dfNewKpp(i) != '' OR NOT kpp(p AS LegalEntity) OR kpp(p AS LegalEntity) = dfNewKpp(i));
+skladDraftPartner (INTEGER i) = OVERRIDE skladPartner(dfCustomer(i)), skladInnPartner(i);
+
 // почему черновик нельзя провести; NULL — можно
 skladDraftProblem (INTEGER i) = CASE
     WHEN NOT skladStock() THEN 'Не задан склад обмена'
     WHEN NOT skladPriceTypeGuid(dfPriceType(i)) THEN 'Нет такого вида цен'
-    WHEN NOT skladPartner(dfCustomer(i)) AND NOT dfNewName(i) THEN 'Покупателя нет в учёте'
+    WHEN NOT skladDraftPartner(i) AND NOT dfNewName(i) THEN 'Покупателя нет в учёте'
     WHEN NOT (GROUP SUM 1 IF dlDraft(INTEGER j) = i) THEN 'В заказе нет строк'
     WHEN (GROUP SUM 1 IF dlDraft(INTEGER j) = i AND NOT skladItem(dlGuid(j))) THEN 'Товара из заказа нет в учёте';
 
+skladNewContacts (Partner p, INTEGER i) {
+    phone(p) <- ISTRING[100](dfNewPhone(i)) IF dfNewPhone(i) != '';
+    email(p) <- ISTRING[400](dfNewEmail(i)) IF dfNewEmail(i) != '';
+    // у партнёра один адрес: адрес доставки, а нет его — юридический
+    address(p) <- ISTRING[150](OVERRIDE (dfNewAddress(i) IF dfNewAddress(i) != ''), (dfNewLegalAddress(i) IF dfNewLegalAddress(i) != ''));
+    isCustomer(p) <- TRUE;
+}
+
 skladNewCustomer (INTEGER i) {
-    NEW p = Individual {
+    IF dfNewKind(i) = 'company' OR dfNewKind(i) = 'ip' THEN NEW l = LegalEntity {
+        skladId(l) <- dfCustomer(i);
+        name(l) <- ISTRING[92](dfNewName(i));
+        dataFullName(l) <- ISTRING[200](dfNewFullName(i)) IF dfNewFullName(i) != '' AND NOT dfNewFullName(i) = dfNewName(i);
+        inn(l) <- dfNewInn(i) IF dfNewInn(i) != '';
+        kpp(l) <- dfNewKpp(i) IF dfNewKind(i) = 'company' AND dfNewKpp(i) != '';
+        // ОГРН в MyCompany уникален: занятый не ставим
+        ogrn(l) <- dfNewOgrn(i) IF dfNewOgrn(i) != '' AND NOT legalEntityOgrn(dfNewOgrn(i));
+        skladNewContacts(l, i);
+    } ELSE NEW p = Individual {
         skladId(p) <- dfCustomer(i);
         lastName(p) <- ISTRING[30](dfNewName(i));
         firstName(p) <- ISTRING[30](substrFrom(dfNewName(i), 31)) IF length(dfNewName(i)) > 30;
-        phone(p) <- ISTRING[100](dfNewPhone(i));
-        isCustomer(p) <- TRUE;
+        // ИНН физлица в MyCompany уникален
+        inn(p) <- dfNewInn(i) IF dfNewInn(i) != '' AND NOT individualInn(dfNewInn(i));
+        skladNewContacts(p, i);
     }
 }
 
 skladCreateOrder (INTEGER i) {
-    IF NOT skladPartner(dfCustomer(i)) THEN skladNewCustomer(i);
+    IF NOT skladDraftPartner(i) THEN skladNewCustomer(i);
     NEW o = Sales.Order {
         skladId(o) <- dfUuid(i);
         skladAuthor(o) <- dfAuthor(i);
         type(o) <- OVERRIDE skladOrderType(), Sales.orderType(r'order');
         company(o) <- OVERRIDE company(skladStock()), defaultCompany();
-        customer(o) <- skladPartner(dfCustomer(i));
+        customer(o) <- skladDraftPartner(i);
         location(o) <- skladStock();
         // MyCompany при смене покупателя или типа ставит вид цен покупателя: сначала даём ему отработать
         executeLocalEvents();
@@ -253,7 +288,8 @@ skladCreateOrder (INTEGER i) {
         dateTime(o) <- currentDateTime();
         scheduledDateTime(o) <- currentDateTime();
         note(o) <- ISTRING(CONCAT '\n', (dfComment(i) IF dfComment(i) != ''), 'Создан в приложении «Склад»: ' + dfAuthor(i),
-                           'Телефон: ' + (dfNewPhone(i) IF dfNewPhone(i) != ''));
+                           'Телефон: ' + (dfNewPhone(i) IF dfNewPhone(i) != ''),
+                           'Адрес доставки: ' + (dfNewAddress(i) IF dfNewAddress(i) != ''));
         FOR dlDraft(INTEGER j) = i NEW l = Sales.OrderLine DO {
             order(l) <- o;
             item(l) <- skladItem(dlGuid(j));
@@ -571,4 +607,54 @@ DESIGN Sales.order {
     sklad {
         MOVE BOX(sc);
     }
+}
+
+// ---- Правка покупателя с телефона ← inbox.customer_edits {id, customer, author, fields, name?, phone?, email?, address?}:
+// меняются только поля из fields (пустое значение — очистить). → push.ack.customer_edits {id, ok, error}
+
+ceId = DATA LOCAL NESTED INTEGER (INTEGER);
+ceCustomer = DATA LOCAL NESTED STRING[36] (INTEGER);
+ceAuthor = DATA LOCAL NESTED ISTRING[100] (INTEGER);
+ceFields = DATA LOCAL NESTED STRING[100] (INTEGER);
+ceName = DATA LOCAL NESTED ISTRING[200] (INTEGER);
+cePhone = DATA LOCAL NESTED ISTRING[50] (INTEGER);
+ceEmail = DATA LOCAL NESTED ISTRING[100] (INTEGER);
+ceAddress = DATA LOCAL NESTED ISTRING[500] (INTEGER);
+ceOk = DATA LOCAL NESTED BOOLEAN (INTEGER);
+ceError = DATA LOCAL NESTED STRING[240] (INTEGER);
+
+FORM skladCustomerEditsIn
+    OBJECTS items = INTEGER EXTID 'customer_edits'
+    PROPERTIES(items) id = ceId, customer = ceCustomer, author = ceAuthor, fields = ceFields,
+                      name = ceName, phone = cePhone, email = ceEmail, address = ceAddress
+;
+
+skladEdits (INTEGER i, STRING f) = isSubstring(r',' + ceFields(i) + r',', r',' + f + r',');
+
+skladEditCustomer (INTEGER i, Partner p) {
+    IF skladEdits(i, 'name') THEN {
+        name(LegalEntity l) <- ISTRING[92](ceName(i)) WHERE l = p;
+        lastName(Individual x) <- ISTRING[30](ceName(i)) WHERE x = p;
+        firstName(Individual x) <- (ISTRING[30](substrFrom(ceName(i), 31)) IF length(ceName(i)) > 30) WHERE x = p;
+    }
+    IF skladEdits(i, 'phone') THEN phone(p) <- ISTRING[100](cePhone(i)) IF cePhone(i) != '';
+    IF skladEdits(i, 'email') THEN email(p) <- ISTRING[400](ceEmail(i)) IF ceEmail(i) != '';
+    IF skladEdits(i, 'address') THEN address(p) <- ISTRING[150](ceAddress(i)) IF ceAddress(i) != '';
+}
+
+skladReceiveCustomerEdits () {
+    IMPORT skladCustomerEditsIn JSON FROM skladInbox();
+    IF NOT (GROUP SUM 1 IF ceId(INTEGER i)) THEN RETURN;
+    FOR ceId(INTEGER i) ORDER i DO {
+        IF NOT skladPartner(ceCustomer(i)) THEN
+            ceError(i) <- 'Покупателя нет в учёте';
+        ELSE NEWSESSION {
+            skladEditCustomer(i, skladPartner(ceCustomer(i)));
+            APPLY;
+            IF canceled() THEN ceError(i) <- STRING[240](OVERRIDE applyMessage(), 'Покупатель не записан');
+            ELSE ceOk(i) <- TRUE;
+        }
+    }
+    skladAckCustomerEdits() <- JSON FROM items = (JSON FROM id = ceId(INTEGER i), ok = ceOk(i), error = ceError(i)
+                                       WHERE ceOk(i) OR ceError(i) ORDER i);
 }

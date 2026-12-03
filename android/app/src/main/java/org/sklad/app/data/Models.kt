@@ -190,7 +190,47 @@ data class Order(
     }
 }
 
-data class Customer(val guid: String, val name: String, val phone: String, val inn: String)
+/** Покупатель из учёта. kind: person — физлицо, company — организация, ip — ИП; priceType — его вид цен; last — дата последнего заказа. */
+data class Customer(
+    val guid: String, val name: String, val phone: String, val inn: String,
+    val kind: String = "", val kpp: String = "", val email: String = "", val address: String = "",
+    val priceType: String = "", val last: String = "",
+) {
+    val kindLabel get() = when (kind) { "company" -> "организация"; "ip" -> "ИП"; else -> "" }
+}
+
+/** Новый покупатель, заводится в учёте вместе с заказом. Реквизиты организации — из DaData или вручную. */
+data class NewCustomer(
+    val kind: String = "person", val name: String = "", val fullName: String = "", val phone: String = "",
+    val email: String = "", val address: String = "", val inn: String = "", val kpp: String = "", val ogrn: String = "",
+    val legalAddress: String = "",
+) {
+    fun toJson(): JSONObject = JSONObject().put("kind", kind).put("name", name.trim()).put("full_name", fullName.trim())
+        .put("phone", phone.trim()).put("email", email.trim()).put("address", address.trim()).put("inn", inn.trim())
+        .put("kpp", if (kind == "company") kpp.trim() else "").put("ogrn", ogrn.trim()).put("legal_address", legalAddress.trim())
+}
+
+/** Организация или ИП из подсказок DaData. status: ACTIVE, LIQUIDATING, LIQUIDATED, BANKRUPT, REORGANIZING. */
+data class Party(
+    val kind: String, val name: String, val fullName: String, val inn: String, val kpp: String, val ogrn: String,
+    val address: String, val status: String, val manager: String,
+)
+
+/** ИНН: 10 цифр — организация, 12 — ИП и физлицо; проверяются контрольные цифры. */
+fun innValid(inn: String): Boolean {
+    if (!inn.all { it.isDigit() }) return false
+    fun sum(k: IntArray) = k.indices.sumOf { k[it] * (inn[it] - '0') } % 11 % 10
+    return when (inn.length) {
+        10 -> sum(intArrayOf(2, 4, 10, 3, 5, 9, 4, 6, 8)) == inn[9] - '0'
+        12 -> sum(intArrayOf(7, 2, 4, 10, 3, 5, 9, 4, 6, 8)) == inn[10] - '0' && sum(intArrayOf(3, 7, 2, 4, 10, 3, 5, 9, 4, 6, 8)) == inn[11] - '0'
+        else -> false
+    }
+}
+
+/** Телефон для сравнения: последние 10 цифр (8 912… и +7 912… — один номер). */
+fun phoneKey(phone: String): String = phone.filter { it.isDigit() }.let { if (it.length >= 10) it.takeLast(10) else it }
+
+fun emailValid(email: String): Boolean = email.isBlank() || Regex("^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$").matches(email.trim())
 
 data class PriceType(val guid: String, val name: String)
 

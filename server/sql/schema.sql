@@ -540,3 +540,28 @@ CREATE TABLE IF NOT EXISTS order_charges (
   KEY order_guid (order_guid),
   KEY status (status)
 ) ENGINE=InnoDB;
+
+-- Покупатель подробнее (1С / lsFusion): вид (person — физлицо, company — организация, ip — ИП), КПП, почта, адрес
+-- доставки, вид цен из договора/карточки, дата последнего заказа (недавние покупатели — сверху списка).
+ALTER TABLE customers ADD COLUMN IF NOT EXISTS kind VARCHAR(10) NOT NULL DEFAULT '';
+ALTER TABLE customers ADD COLUMN IF NOT EXISTS kpp VARCHAR(20) NOT NULL DEFAULT '';
+ALTER TABLE customers ADD COLUMN IF NOT EXISTS email VARCHAR(100) NOT NULL DEFAULT '';
+ALTER TABLE customers ADD COLUMN IF NOT EXISTS address VARCHAR(500) NOT NULL DEFAULT '';
+ALTER TABLE customers ADD COLUMN IF NOT EXISTS price_type CHAR(36) NOT NULL DEFAULT '';
+ALTER TABLE customers ADD COLUMN IF NOT EXISTS last_order DATE NULL;
+
+-- Правка покупателя с телефона (имя, телефон, почта, адрес доставки) → учёт. Строка customers меняется сразу,
+-- hash сбрасывается: следующая выгрузка учёта вернёт его правду, если учёт правку не принял.
+CREATE TABLE IF NOT EXISTS customer_edits (
+  id         INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+  uuid       CHAR(36)     NOT NULL,
+  customer   CHAR(36)     NOT NULL,
+  payload    JSON         NOT NULL,
+  status     ENUM('pending','done','error') NOT NULL DEFAULT 'pending',
+  error      VARCHAR(500) NOT NULL DEFAULT '',
+  user_id    INT UNSIGNED NULL,
+  created_at DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  done_at    DATETIME     NULL,
+  UNIQUE KEY uuid (uuid),
+  KEY status (status)
+) ENGINE=InnoDB;

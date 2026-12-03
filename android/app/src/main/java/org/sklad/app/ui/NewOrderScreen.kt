@@ -20,6 +20,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Remove
@@ -60,6 +61,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.sklad.app.data.Customer
+import org.sklad.app.data.NewCustomer
 import org.sklad.app.data.NewLine
 import org.sklad.app.data.PriceType
 import org.sklad.app.data.Product
@@ -79,8 +81,8 @@ fun NewOrderScreen(nav: Nav) {
     val repo = ctx.repo
     var step by remember { mutableStateOf(Step.Form) }
     var customer by remember { mutableStateOf<Customer?>(null) }
-    var newName by remember { mutableStateOf("") }
-    var newPhone by remember { mutableStateOf("") }
+    var newCustomer by remember { mutableStateOf<NewCustomer?>(null) }
+    var editCustomer by remember { mutableStateOf(false) }
     var type by remember { mutableStateOf<PriceType?>(null) }
     var comment by remember { mutableStateOf("") }
     val lines = remember { mutableStateListOf<NewLine>() }
@@ -114,10 +116,19 @@ fun NewOrderScreen(nav: Nav) {
         if (hit != null) { Feedback.ok(ctx); add(hit.product); step = Step.Form } else Feedback.bad(ctx)
     }
 
-    val hasCustomer = customer != null || newName.trim().length >= 2
+    val hasCustomer = customer != null || newCustomer != null
+    // Вид цен покупателя (из договора или последнего заказа) ставится сам; переключить можно.
+    val customerType = customer?.priceType?.let { g -> types.firstOrNull { it.guid == g } }
+    fun pickCustomer(c: Customer?) {
+        customer = c
+        if (c != null) types.firstOrNull { it.guid == c.priceType }?.let { type = it }
+    }
     val dirty = hasCustomer || lines.isNotEmpty() || comment.isNotBlank()
     val leave = { if (step != Step.Form) step = Step.Form else if (dirty) confirmExit = true else nav.back() }
     BackHandler(onBack = leave)
+
+    val editing = customer
+    if (editCustomer && editing != null) CustomerEditDialog(editing, onDismiss = { editCustomer = false }) { customer = it; editCustomer = false }
 
     if (confirmExit) AlertDialog(
         onDismissRequest = { confirmExit = false },
@@ -166,7 +177,7 @@ fun NewOrderScreen(nav: Nav) {
                     Button(
                         enabled = hasCustomer && lines.isNotEmpty() && type != null,
                         onClick = {
-                            repo.createOrder(customer, newName, newPhone, type!!, comment, lines.toList())
+                            repo.createOrder(customer, newCustomer, type!!, comment, lines.toList())
                             android.widget.Toast.makeText(ctx, "Заказ отправлен. Появится в сборке, когда $ERP его создаст", android.widget.Toast.LENGTH_LONG).show()
                             nav.back()
                         },
@@ -176,28 +187,43 @@ fun NewOrderScreen(nav: Nav) {
         },
     ) { pad ->
         when (step) {
-            Step.Customer -> CustomerPicker(Modifier.padding(pad), newName, newPhone) { c, name, phone ->
-                customer = c; newName = name; newPhone = phone; step = Step.Form
-            }
+            Step.Customer -> CustomerPicker(Modifier.padding(pad), newCustomer,
+                onPick = { c -> pickCustomer(c); newCustomer = null; step = Step.Form },
+                onNew = { n -> pickCustomer(null); newCustomer = n; step = Step.Form },
+            )
             Step.Product -> ProductPicker(Modifier.padding(pad)) { p -> add(p); step = Step.Form }
             Step.Form -> LazyColumn(Modifier.padding(pad).fillMaxSize(), contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 item {
                     Card(Modifier.fillMaxWidth().clickable { step = Step.Customer }, colors = CardDefaults.cardColors(containerColor = Color.White)) {
-                        Column(Modifier.padding(14.dp)) {
-                            Text("Покупатель", fontSize = 13.sp, color = Color.Gray)
-                            if (hasCustomer) {
-                                Text(customer?.name ?: newName.trim(), fontSize = 18.sp, fontWeight = FontWeight.Medium)
-                                val sub = customer?.phone ?: listOf("новый покупатель", newPhone.trim()).filter { it.isNotBlank() }.joinToString(" · ")
-                                if (sub.isNotBlank()) Text(sub, fontSize = 14.sp, color = Color.Gray)
-                            } else {
-                                Text("Выбрать или завести нового", fontSize = 18.sp, color = Navy)
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f).padding(14.dp)) {
+                                Text("Покупатель", fontSize = 13.sp, color = Color.Gray)
+                                val c = customer
+                                val n = newCustomer
+                                when {
+                                    c != null -> {
+                                        Text(c.name, fontSize = 18.sp, fontWeight = FontWeight.Medium)
+                                        val sub = customerLine(c)
+                                        if (sub.isNotBlank()) Text(sub, fontSize = 14.sp, color = Color.Gray)
+                                        if (c.address.isNotBlank()) Text(c.address, fontSize = 13.sp, color = Color.Gray)
+                                    }
+                                    n != null -> {
+                                        Text(n.name.trim(), fontSize = 18.sp, fontWeight = FontWeight.Medium)
+                                        val kind = when (n.kind) { "company" -> "новая организация"; "ip" -> "новый ИП"; else -> "новый покупатель" }
+                                        val sub = listOf(kind, n.phone.trim(), if (n.inn.isNotBlank()) "ИНН ${n.inn}" else "").filter { it.isNotBlank() }.joinToString(" · ")
+                                        Text(sub, fontSize = 14.sp, color = Color.Gray)
+                                        if (n.address.isNotBlank()) Text(n.address, fontSize = 13.sp, color = Color.Gray)
+                                    }
+                                    else -> Text("Выбрать или завести нового", fontSize = 18.sp, color = Navy)
+                                }
                             }
+                            if (customer != null) IconButton(onClick = { editCustomer = true }) { Icon(Icons.Filled.Edit, "Изменить покупателя", tint = Navy) }
                         }
                     }
                 }
                 item {
                     Column {
-                        Text("Цены", fontSize = 13.sp, color = Color.Gray)
+                        Text(if (customerType != null) "Цены (у покупателя — «${customerType.name}»)" else "Цены", fontSize = 13.sp, color = Color.Gray)
                         if (types.isEmpty()) Text("Виды цен ещё не пришли из $ERP — подождите синхронизации", fontSize = 14.sp, color = Warn)
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             types.forEach { t -> FilterChip(selected = type?.guid == t.guid, onClick = { type = t }, label = { Text(t.name) }) }
@@ -251,61 +277,6 @@ private fun LineCard(l: NewLine, onQty: (Double) -> Unit, onPrice: () -> Unit, o
                 Text("${fmtQty(l.qty * l.price)} ₽", fontSize = 16.sp, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f), textAlign = androidx.compose.ui.text.style.TextAlign.End)
             }
             if (l.qty > p.free) Text("Больше свободного остатка — заказ создастся, но без резерва", fontSize = 12.sp, color = Bad)
-        }
-    }
-}
-
-@Composable
-private fun CustomerPicker(modifier: Modifier, name0: String, phone0: String, onPick: (Customer?, String, String) -> Unit) {
-    val ctx = LocalContext.current
-    val repo = ctx.repo
-    val rev by repo.rev.collectAsState()
-    var text by remember { mutableStateOf("") }
-    var creating by remember { mutableStateOf(false) }
-    var name by remember { mutableStateOf(name0) }
-    var phone by remember { mutableStateOf(phone0) }
-    val found by produceState(emptyList<Customer>(), text, rev) {
-        value = withContext(Dispatchers.IO) { repo.db.customers(text, 100) }
-    }
-    Column(modifier.fillMaxSize()) {
-        if (creating) {
-            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                OutlinedTextField(name, { name = it.take(100) }, singleLine = true, label = { Text("Имя или название") }, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(phone, { phone = it.take(30) }, singleLine = true, label = { Text("Телефон") },
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone), modifier = Modifier.fillMaxWidth())
-                Text("Покупатель появится в $ERP вместе с заказом", fontSize = 13.sp, color = Color.Gray)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(onClick = { creating = false }) { Text("К списку") }
-                    Button(enabled = name.trim().length >= 2, onClick = { onPick(null, name, phone) }) { Text("Готово") }
-                }
-            }
-        } else {
-            OutlinedTextField(text, { text = it }, singleLine = true, label = { Text("Имя, телефон или ИНН") },
-                modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 12.dp))
-            LazyColumn(contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                item {
-                    Card(Modifier.fillMaxWidth().clickable { if (name.isBlank()) name = text; creating = true }, colors = CardDefaults.cardColors(containerColor = Color(0xFFE3F0FF))) {
-                        Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Filled.PersonAdd, null, tint = Navy); Gap(10.dp)
-                            Text("Новый покупатель", fontSize = 17.sp, color = Navy, fontWeight = FontWeight.Medium)
-                        }
-                    }
-                }
-                items(found, key = { it.guid }) { c ->
-                    Card(Modifier.fillMaxWidth().clickable { onPick(c, "", "") }, colors = CardDefaults.cardColors(containerColor = Color.White)) {
-                        Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
-                            Text(c.name, fontSize = 16.sp)
-                            val sub = listOf(c.phone, if (c.inn.isNotBlank()) "ИНН ${c.inn}" else "").filter { it.isNotBlank() }.joinToString(" · ")
-                            if (sub.isNotBlank()) Text(sub, fontSize = 13.sp, color = Color.Gray)
-                        }
-                    }
-                }
-                if (found.isEmpty()) item {
-                    Text(if (text.isBlank()) "Покупатели ещё не пришли из $ERP — подождите синхронизации" else "В $ERP такого нет — заведите нового",
-                        fontSize = 14.sp, color = Color.Gray, modifier = Modifier.padding(8.dp))
-                }
-                if (found.size >= 100) item { Text("Показаны первые 100 — уточните поиск", fontSize = 13.sp, color = Color.Gray, modifier = Modifier.padding(8.dp)) }
-            }
         }
     }
 }

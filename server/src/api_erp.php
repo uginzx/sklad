@@ -14,11 +14,12 @@ declare(strict_types=1);
  *      «sklad:<GUID товара>:<photo_id>», фото коробки — номер снимка photo_id у заказа owner),
  *      reprices — новая стоимость доставки заказа [{id, order, amount, old}] (строка доставки в заказе),
  *      charges — доплаты с телефона [{id, op: add|del, order, amount, reason, author}] (строка «Доплата»).
+ *      customer_edits — правки покупателей [{id, customer, author, fields, name?, phone?, email?, address?}] (customers.php).
  *      Пустой ответ — ничего нет.
  * GET  /api/erp/photo/<id>, /api/erp/product_photo/<id> — JPEG фото коробки и снимка товара
  * POST /api/erp/push {ack:{…}, pricetypes, customers, orders, products} — каждая часть необязательна:
  *      ack.drafts {items}, ack.results {guids}, ack.cells {items}, ack.dims {items}, ack.product_photos {ids},
- *      ack.inventories {items}, ack.order_adds {items}, ack.photo_dels, ack.reprices, ack.charges {items: [{id, ok, error}]} — те же тела, что у
+ *      ack.inventories {items}, ack.order_adds {items}, ack.photo_dels, ack.reprices, ack.charges, ack.customer_edits {items: [{id, ok, error}]} — те же тела, что у
  *      /api/1c/*_ack; ack.product_photos — без имён файлов: имя снимка в учёте всегда «sklad:<GUID товара>:<id>», сервер ставит его сам;
  *      pricetypes {items} — полный список; customers {items, full}; products {items, full, cells} — как у 1С;
  *      orders {items, full, remove:[guid]} — заказ может нести services [{name, sum}] (доставка и услуги);
@@ -70,6 +71,7 @@ function erp_collect(): array
         'photo_dels' => erp_photo_dels(),
         'reprices' => c1_reprices()['items'],
         'charges' => c1_charges()['items'],
+        'customer_edits' => c1_customer_edits()['items'],
     ] + (function_exists('c1_order_adds') ? ['order_adds' => c1_order_adds()['items']] : []); // сервер с дозаказами
 }
 
@@ -85,7 +87,7 @@ function erp_photo_dels(): array
 
 function erp_empty(array $box): bool
 {
-    foreach (['results', 'moved', 'dims', 'product_photos', 'drafts', 'inventories', 'order_adds', 'photo_dels', 'reprices', 'charges'] as $k) {
+    foreach (['results', 'moved', 'dims', 'product_photos', 'drafts', 'inventories', 'order_adds', 'photo_dels', 'reprices', 'charges', 'customer_edits'] as $k) {
         if (!empty($box[$k])) {
             return false;
         }
@@ -142,6 +144,7 @@ function erp_push(array $in): array
         'photo_dels' => 'c1_photo_dels_ack',
         'reprices' => 'c1_reprices_ack',
         'charges' => 'c1_charges_ack',
+        'customer_edits' => 'c1_customer_edits_ack',
     ] as $k => $fn) {
         if (($part = erp_part($ack, $k)) !== null && function_exists($fn)) {
             if ($k === 'product_photos') {
